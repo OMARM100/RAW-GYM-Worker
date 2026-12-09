@@ -1,9 +1,6 @@
 /*
  * RAW GYM Gist Sync Worker
- *
- * Cloudflare Worker
- *
- * Required Secrets:
+ * Required Cloudflare Secrets:
  * GITHUB_TOKEN
  * DASHBOARD_KEY
  */
@@ -71,11 +68,14 @@ function normalizePayload(input) {
   const cleanText = (value, max) =>
     String(value == null ? '' : value).slice(0, max);
 
+  // PACKAGES
   const packages = input.packages.map((pkg, index) => {
     pkg = pkg && typeof pkg === 'object' ? pkg : {};
 
     const features = Array.isArray(pkg.features)
-      ? pkg.features.slice(0, 30).map((f) => cleanText(f, 300))
+      ? pkg.features
+          .slice(0, 30)
+          .map((f) => cleanText(f, 300))
       : [];
 
     return {
@@ -85,11 +85,42 @@ function normalizePayload(input) {
       price: cleanText(pkg.price, 50),
       period: cleanText(pkg.period, 100),
       featured: Boolean(pkg.featured),
-      buttonText: cleanText(
-        pkg.buttonText || 'احجز اشتراكك',
-        100
-      ),
+      buttonText: cleanText(pkg.buttonText || 'احجز اشتراكك', 100),
       features
+    };
+  });
+
+  // BRANCHES
+  const rawBranches = Array.isArray(input.branches)
+    ? input.branches
+    : [];
+
+  if (rawBranches.length > 40) {
+    throw new Error('Too many branches.');
+  }
+
+  const branches = rawBranches.map((branch, index) => {
+    branch = branch && typeof branch === 'object' ? branch : {};
+
+    return {
+      id: cleanText(branch.id || ('branch-' + (index + 1)), 80),
+      name: cleanText(
+        branch.name || branch.title || ('فرع ' + (index + 1)),
+        180
+      ),
+      description: cleanText(branch.description, 1200),
+      image: cleanText(branch.image || branch.imageUrl, 1800),
+      mapsUrl: cleanText(
+        branch.mapsUrl ||
+        branch.mapUrl ||
+        branch.locationUrl,
+        1200
+      ),
+      phone: cleanText(
+        branch.phone || branch.whatsappPhone,
+        40
+      ),
+      whatsappMessage: cleanText(branch.whatsappMessage, 500)
     };
   });
 
@@ -107,6 +138,7 @@ function normalizePayload(input) {
       tiktok: cleanText(social.tiktok, 500)
     },
 
+    branches,
     packages
   };
 }
@@ -115,6 +147,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    // CORS PREFLIGHT
     if (request.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
@@ -122,6 +155,7 @@ export default {
       });
     }
 
+    // HEALTH CHECK
     if (
       request.method === 'GET' &&
       url.pathname === '/health'
@@ -135,6 +169,35 @@ export default {
       });
     }
 
+    // VERIFY ADMIN KEY
+    if (
+      request.method === 'POST' &&
+      url.pathname === '/verify'
+    ) {
+      if (!env.DASHBOARD_KEY) {
+        return jsonResponse({
+          ok: false,
+          error: 'DASHBOARD_KEY is not configured.'
+        }, 503);
+      }
+
+      const suppliedKey =
+        request.headers.get('X-Dashboard-Key') || '';
+
+      if (!constantTimeEqual(suppliedKey, env.DASHBOARD_KEY)) {
+        return jsonResponse({
+          ok: false,
+          error: 'رمز الإدارة غير صحيح.'
+        }, 401);
+      }
+
+      return jsonResponse({
+        ok: true,
+        authenticated: true
+      });
+    }
+
+    // SAVE ENDPOINT
     if (
       request.method !== 'POST' ||
       url.pathname !== '/save'
@@ -152,21 +215,18 @@ export default {
       }, 503);
     }
 
+    // CHECK ADMIN KEY
     const suppliedKey =
       request.headers.get('X-Dashboard-Key') || '';
 
-    if (
-      !constantTimeEqual(
-        suppliedKey,
-        env.DASHBOARD_KEY
-      )
-    ) {
+    if (!constantTimeEqual(suppliedKey, env.DASHBOARD_KEY)) {
       return jsonResponse({
         ok: false,
         error: 'Invalid dashboard access key.'
       }, 401);
     }
 
+    // READ REQUEST
     let input;
 
     try {
@@ -188,6 +248,7 @@ export default {
       }, 400);
     }
 
+    // NORMALIZE DATA
     let payload;
 
     try {
@@ -200,6 +261,7 @@ export default {
       }, 400);
     }
 
+    // UPDATE GITHUB GIST
     try {
       const githubResponse = await fetch(GITHUB_API, {
         method: 'PATCH',
@@ -221,9 +283,9 @@ export default {
         })
       });
 
-      const result = await githubResponse.json().catch(
-        () => ({})
-      );
+      const result = await githubResponse
+        .json()
+        .catch(() => ({}));
 
       if (!githubResponse.ok) {
         const message =
@@ -241,7 +303,9 @@ export default {
         ok: true,
         updatedAt: payload.updatedAt,
         file: 'data.json',
-        gistId: GIST_ID
+        gistId: GIST_ID,
+        branches: payload.branches.length,
+        packages: payload.packages.length
       });
 
     } catch (error) {
