@@ -1,4 +1,3 @@
-```javascript
 /*
  * RAW GYM Gist Sync Worker
  *
@@ -253,4 +252,3 @@ export default {
     }
   }
 };
-```
