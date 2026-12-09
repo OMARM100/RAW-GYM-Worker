@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "raw-gym-sync",
+  "name": "raw-gym-worker",
   "main": "RAW-GYM-Gist-Sync-Worker.js",
   "compatibility_date": "2026-12-09"
 }
