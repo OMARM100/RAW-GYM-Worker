@@ -16,6 +16,9 @@ const TRANSLATIONS_GIST_API = 'https://api.github.com/gists/' + TRANSLATIONS_GIS
 
 const MAX_DATA_BODY = 150000;
 const MAX_TRANSLATIONS_BODY = 250000;
+const INQUIRIES_FILE = 'inquiries.json';
+const MAX_INQUIRIES_BODY = 950000;
+const MAX_INQUIRY_REQUEST = 12000;
 
 function corsHeaders() {
   return {
@@ -106,7 +109,7 @@ async function readGistFile(env, gistApi, fileName) {
   }
 
   if (!parsed || typeof parsed !== 'object') {
-    throw new Error('Translations JSON root must be an object or array.');
+    throw new Error(fileName + ' JSON root must be an object or array.');
   }
 
   return parsed;
@@ -196,8 +199,61 @@ function normalizePayload(input) {
       facebook: cleanText(social.facebook, 500),
       tiktok: cleanText(social.tiktok, 500)
     },
+    inquiryForm: { enabled: !(input.inquiryForm && input.inquiryForm.enabled === false) },
     branches,
     packages
+  };
+}
+
+
+function inquiriesGistApi(env) {
+  if (!env.INQUIRIES_GIST_ID) throw new Error('INQUIRIES_GIST_ID is not configured.');
+  return 'https://api.github.com/gists/' + String(env.INQUIRIES_GIST_ID).trim();
+}
+async function readPrivateInquiries(env) {
+  if (!env.GITHUB_TOKEN || !env.INQUIRIES_GIST_ID) throw new Error('Private inquiries storage is not configured.');
+  const response = await fetch(inquiriesGistApi(env), { method:'GET', headers:githubHeaders(env), cf:{cacheTtl:0,cacheEverything:false} });
+  const gist = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(gist.message || ('Could not read inquiries Gist: HTTP ' + response.status));
+  if (gist.public !== false) throw new Error('The inquiries Gist must be PRIVATE. Refusing to read or write personal data in a public Gist.');
+  const file = gist.files && gist.files[INQUIRIES_FILE];
+  if (!file) throw new Error('The private Gist must contain ' + INQUIRIES_FILE + '.');
+  let content = typeof file.content === 'string' ? file.content : '';
+  if ((!content || file.truncated) && file.raw_url) {
+    const rawResponse = await fetch(file.raw_url, {cache:'no-store'});
+    if (!rawResponse.ok) throw new Error('Could not read private inquiries JSON.');
+    content = await rawResponse.text();
+  }
+  let document;
+  try { document = JSON.parse(content); } catch (error) { throw new Error('inquiries.json contains invalid JSON.'); }
+  if (!document || typeof document !== 'object' || !Array.isArray(document.inquiries)) {
+    throw new Error('inquiries.json must contain an inquiries array.');
+  }
+  return { gist:gist, document:document };
+}
+async function writePrivateInquiries(env, document) {
+  const content = JSON.stringify(document, null, 2);
+  if (content.length > MAX_INQUIRIES_BODY) throw new Error('The inquiries file has reached its size limit. Archive older entries before accepting more.');
+  return writeGistFile(env, inquiriesGistApi(env), INQUIRIES_FILE, content);
+}
+function normalizeInquiry(input) {
+  if (!input || typeof input !== 'object') throw new Error('Invalid inquiry payload.');
+  const fullName = cleanText(input.fullName, 120).trim();
+  const phone = cleanText(input.phone, 30).trim();
+  const complaint = cleanText(input.complaint, 3000).trim();
+  const subscriptionCode = cleanText(input.subscriptionCode, 100).trim();
+  const digits = phone.replace(/[^0-9]/g, '');
+  if (fullName.length < 2) throw new Error('يرجى إدخال الاسم الكامل.');
+  if (digits.length < 7 || digits.length > 20) throw new Error('رقم الهاتف غير صالح.');
+  if (complaint.length < 5) throw new Error('يرجى كتابة تفاصيل الشكوى أو الاستفسار.');
+  return {
+    id: crypto.randomUUID(),
+    createdAt: new Date().toISOString(),
+    fullName: fullName,
+    phone: phone,
+    complaint: complaint,
+    subscriptionCode: subscriptionCode,
+    status: 'new'
   };
 }
 
@@ -226,7 +282,8 @@ export default {
         writeConfigured: Boolean(env.GITHUB_TOKEN && env.DASHBOARD_KEY),
         translationsConfigured: Boolean(
           env.GITHUB_TOKEN && env.DASHBOARD_KEY && TRANSLATIONS_GIST_ID
-        )
+        ),
+        inquiriesConfigured: Boolean(env.GITHUB_TOKEN && env.DASHBOARD_KEY && env.INQUIRIES_GIST_ID)
       });
     }
 
@@ -238,6 +295,49 @@ export default {
         return jsonResponse({ ok: false, error: 'رمز الإدارة غير صحيح.' }, 401);
       }
       return jsonResponse({ ok: true, authenticated: true });
+    }
+
+
+    // Public website form: receives a new inquiry and stores it only in a PRIVATE Gist.
+    if (request.method === 'POST' && url.pathname === '/submit-inquiry') {
+      if (!env.GITHUB_TOKEN || !env.INQUIRIES_GIST_ID) {
+        return jsonResponse({ ok:false, error:'نموذج الاستفسارات غير مُعدّ بعد.' }, 503);
+      }
+      let input;
+      try { input = await readRequestJson(request, MAX_INQUIRY_REQUEST); }
+      catch (error) { return jsonResponse({ ok:false, error:error.message }, 400); }
+      // A filled honeypot is treated as a successful submission to avoid educating bots.
+      if (String(input.website || '').trim()) return jsonResponse({ ok:true, accepted:true });
+      let inquiry;
+      try { inquiry = normalizeInquiry(input); }
+      catch (error) { return jsonResponse({ ok:false, error:error.message }, 400); }
+      try {
+        const stored = await readPrivateInquiries(env);
+        const document = stored.document;
+        if (document.inquiries.length >= 10000) {
+          return jsonResponse({ ok:false, error:'تم الوصول إلى الحد الأقصى لسجل الاستفسارات.' }, 507);
+        }
+        document.inquiries.push(inquiry);
+        document.updatedAt = inquiry.createdAt;
+        const gist = await writePrivateInquiries(env, document);
+        return jsonResponse({ ok:true, accepted:true, id:inquiry.id, createdAt:inquiry.createdAt, gistUpdatedAt:gist.updated_at || null }, 201);
+      } catch (error) {
+        return jsonResponse({ ok:false, error:error.message }, 502);
+      }
+    }
+
+    // Private dashboard read-only endpoint. No public endpoint exposes submitted inquiries.
+    if (request.method === 'GET' && url.pathname === '/inquiries') {
+      if (!env.GITHUB_TOKEN || !env.DASHBOARD_KEY || !env.INQUIRIES_GIST_ID) {
+        return jsonResponse({ ok:false, error:'إعدادات ملف الاستفسارات الخاص غير مكتملة في Worker.' }, 503);
+      }
+      if (!isAuthorized(request, env)) return jsonResponse({ ok:false, error:'رمز الإدارة غير صحيح.' }, 401);
+      try {
+        const stored = await readPrivateInquiries(env);
+        return jsonResponse({ ok:true, file:INQUIRIES_FILE, updatedAt:stored.document.updatedAt || stored.gist.updated_at || null, inquiries:stored.document.inquiries });
+      } catch (error) {
+        return jsonResponse({ ok:false, error:error.message }, 502);
+      }
     }
 
     if (request.method === 'GET' && url.pathname === '/translations') {
